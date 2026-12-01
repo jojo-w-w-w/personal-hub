@@ -4,7 +4,7 @@ import { Eye, Lock, Pencil, Trash2 } from "lucide-react";
 
 import { REVIEW_TYPES, POST_STATUSES, optionLabel } from "@/lib/constants";
 import type { Post } from "@/lib/types";
-import { cn, excerptOf, formatDate } from "@/lib/utils";
+import { cn, contentLength, excerptOf, formatDate } from "@/lib/utils";
 
 export function PostCard({
   post,
@@ -48,7 +48,7 @@ export function PostCard({
             {post.excerpt || excerptOf(post.content) || "（还没写内容）"}
           </p>
           <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
-            {formatDate(post.updated_at)} · {post.content.length} 字
+            {formatDate(post.updated_at)} · {contentLength(post.content)} 字
           </p>
         </button>
 

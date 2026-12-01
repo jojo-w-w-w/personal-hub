@@ -162,6 +162,17 @@ export function excerptOf(markdown: string, max = 96): string {
   return plain.length > max ? `${plain.slice(0, max)}…` : plain;
 }
 
+/** 正文字数：剔除图片、代码块与 Markdown 符号，避免内嵌图片把数字撑到几十万 */
+export function contentLength(markdown: string): number {
+  const plain = markdown
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/[#>*_`~|]/g, "")
+    .replace(/\s+/g, "");
+  return plain.length;
+}
+
 export function initials(name: string): string {
   const trimmed = name.trim();
   if (!trimmed) return "H";

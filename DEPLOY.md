@@ -261,3 +261,18 @@ curl -X POST http://127.0.0.1:3100/api/extract -H "content-type: application/jso
 
 返回 `"due_at":"2026-12-02T11:00:00.000Z"`（= 北京时间 12 月 2 日 19:00）即为正确。
 
+## 文章 / 复盘里插图
+
+知识库的编辑器支持三种插法：点工具栏「插入图片」选文件、直接 **Ctrl+V 粘贴截图**、把图片**拖进输入框**。
+上传前会先在浏览器里压缩（长边 ≤1440px、超长截图按宽度 1100px、目标 ≤300KB），再以 Markdown 图片语法插入正文，
+点「预览」可以立刻看到排版效果。
+
+- **默认：内嵌**。图片以 data URL 直接存进 `posts.content`，不依赖任何存储桶，导出的 `.md` / `.doc` 自带图片，
+  换设备、断网都能看。代价是正文变长，多端 Realtime 同步的数据量会略大，所以单图控制在 300KB 左右。
+- **可选：Supabase Storage**（正文更轻）。执行 `supabase/storage.sql` 建好 `post-images` 桶与策略，
+  然后在 `.env.local` 和 Vercel 里加 `NEXT_PUBLIC_IMAGE_BUCKET=post-images`。
+  之后插图会先尝试上传，拿到公开 URL 就用 URL；上传失败自动回退成内嵌，不影响你继续写。
+
+> Vercel 部署时记得：改了 `NEXT_PUBLIC_*` 变量要 **Redeploy** 才生效（构建期注入）。
+
+

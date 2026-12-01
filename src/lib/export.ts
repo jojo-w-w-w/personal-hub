@@ -79,6 +79,7 @@ function escapeHtml(input: string): string {
 
 function inline(text: string): string {
   return escapeHtml(text)
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, '<img src="$2" alt="$1" />')
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>")
@@ -124,6 +125,18 @@ export function markdownToHtml(markdown: string): string {
     if (!line.trim()) {
       flushParagraph();
       closeList();
+      continue;
+    }
+    const image = line.trim().match(/^!\[([^\]]*)\]\((\S+?)\)$/);
+    if (image) {
+      flushParagraph();
+      closeList();
+      const alt = image[1].trim();
+      out.push(
+        `<figure><img src="${escapeHtml(image[2])}" alt="${escapeHtml(alt || "图片")}" loading="lazy" decoding="async" />` +
+          (alt ? `<figcaption>${escapeHtml(alt)}</figcaption>` : "") +
+          "</figure>",
+      );
       continue;
     }
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
@@ -198,6 +211,9 @@ blockquote { margin: 0 0 8pt; padding: 4pt 8pt; border-left: 2pt solid #d0d7de; 
 ul, ol { margin: 0 0 8pt 18pt; }
 hr { border: none; border-top: 0.75pt solid #d0d7de; margin: 12pt 0; }
 table { border-collapse: collapse; }
+img { max-width: 100%; height: auto; }
+figure { margin: 0 0 10pt; text-align: center; }
+figcaption { font-size: 9pt; color: #57606a; }
 </style>
 </head>
 <body>
