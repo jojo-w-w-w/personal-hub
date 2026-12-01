@@ -823,6 +823,11 @@ body {
   border-radius: var(--radius-md, 10px);
   border: 1px solid var(--border);
   background: var(--surface-2, rgba(127, 127, 127, 0.06));
+  cursor: zoom-in;
+  transition: filter 160ms ease, transform 160ms ease;
+}
+.prose-hub img:hover {
+  filter: brightness(1.04);
 }
 .prose-hub figure {
   margin: 0.9em 0;

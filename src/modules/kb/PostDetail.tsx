@@ -32,6 +32,7 @@ export function PostDetail({
 }) {
   const { toast } = useToast();
   const [copied, setCopied] = useState(false);
+  const [zoom, setZoom] = useState<{ src: string; alt: string } | null>(null);
 
   const markdown = useMemo(() => {
     if (!post) return "";
@@ -128,8 +129,55 @@ export function PostDetail({
       ) : null}
       <div
         className="prose-hub text-sm"
+        onClick={(event) => {
+          const target = event.target as HTMLElement | null;
+          if (target?.tagName !== "IMG") return;
+          const image = target as HTMLImageElement;
+          setZoom({ src: image.currentSrc || image.src, alt: image.alt });
+        }}
         dangerouslySetInnerHTML={{ __html: html || "<p>（空白内容）</p>" }}
       />
+
+      {zoom ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={zoom.alt || "图片预览"}
+          className="fixed inset-0 z-[70] flex flex-col items-center justify-center gap-3 bg-black/85 p-4 backdrop-blur-sm"
+          onClick={() => setZoom(null)}
+        >
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={zoom.src}
+            alt={zoom.alt}
+            className="max-h-[82vh] max-w-full rounded-lg object-contain shadow-2xl"
+          />
+          <div className="flex items-center gap-2" onClick={(event) => event.stopPropagation()}>
+            <a
+              href={zoom.src}
+              target="_blank"
+              rel="noreferrer"
+              className="rounded-full bg-white/15 px-4 py-2 text-xs text-white transition hover:bg-white/25"
+            >
+              在新标签页打开原图
+            </a>
+            <a
+              href={zoom.src}
+              download={zoom.alt || "image"}
+              className="rounded-full bg-white/15 px-4 py-2 text-xs text-white transition hover:bg-white/25"
+            >
+              下载原图
+            </a>
+            <button
+              type="button"
+              onClick={() => setZoom(null)}
+              className="rounded-full bg-white/15 px-4 py-2 text-xs text-white transition hover:bg-white/25"
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+      ) : null}
     </Modal>
   );
 }

@@ -264,15 +264,19 @@ curl -X POST http://127.0.0.1:3100/api/extract -H "content-type: application/jso
 ## 文章 / 复盘里插图
 
 知识库的编辑器支持三种插法：点工具栏「插入图片」选文件、直接 **Ctrl+V 粘贴截图**、把图片**拖进输入框**。
-上传前会先在浏览器里压缩（长边 ≤1440px、超长截图按宽度 1100px、目标 ≤300KB），再以 Markdown 图片语法插入正文，
-点「预览」可以立刻看到排版效果。
 
-- **默认：内嵌**。图片以 data URL 直接存进 `posts.content`，不依赖任何存储桶，导出的 `.md` / `.doc` 自带图片，
-  换设备、断网都能看。代价是正文变长，多端 Realtime 同步的数据量会略大，所以单图控制在 300KB 左右。
-- **可选：Supabase Storage**（正文更轻）。执行 `supabase/storage.sql` 建好 `post-images` 桶与策略，
-  然后在 `.env.local` 和 Vercel 里加 `NEXT_PUBLIC_IMAGE_BUCKET=post-images`。
-  之后插图会先尝试上传，拿到公开 URL 就用 URL；上传失败自动回退成内嵌，不影响你继续写。
+流程：浏览器先压图（长边 ≤2000px，超长截图按宽度 1400px，先降画质再缩尺寸，目标 ≤1.6MB）→ `POST /api/upload`
+→ 服务端用 `service_role` 写进 Supabase Storage 的 `post-images` 桶（首次自动创建，公开读）
+→ 正文里只插一行短链接 `![说明](https://<项目>.supabase.co/storage/v1/object/public/post-images/…)`。
 
-> Vercel 部署时记得：改了 `NEXT_PUBLIC_*` 变量要 **Redeploy** 才生效（构建期注入）。
+- 正文不再出现一屏 base64，多端同步、复制 Markdown、导出 `.md` / `.doc` 都很轻。
+- 阅读时**点图片即可放大**（灯箱），支持「在新标签页打开原图」和「下载原图」。
+- 上传要求：已登录 + 服务端配了 `SUPABASE_SERVICE_ROLE_KEY`；桶名可用 `IMAGE_BUCKET` 改，默认 `post-images`。
+- `supabase/storage.sql` 变成**可选**：只有在你想自己预建桶、或改成浏览器直传时才需要执行。
+- 旧文章里已经内嵌的 base64 图片仍然能正常显示和导出，不受影响。
+
+> 图片走的是公开读的桶：链接知道就能看，但链接带随机串、不可枚举。介意的话把桶改私有，再给 `storage.objects`
+> 加一条 `authenticated` 的 select 策略（那样未登录访客就看不到正文图了）。
+
 
 

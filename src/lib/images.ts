@@ -1,17 +1,15 @@
 "use client";
 
 /**
- * 图片处理：把用户选/贴/拖进来的图片压缩成可内嵌的 data URL。
+ * 图片处理：浏览器里压缩 → POST 到 /api/upload → 拿到公开 URL 再插进 Markdown。
  *
- * 为什么默认内嵌而不是直传对象存储：
- *  - 个人站点单张图几万到几十万字节，内嵌后文章 Markdown 自带图片，导出 .md / .doc 直接可用；
- *  - 不依赖用户先建 Storage bucket 与策略，开箱即用。
- * 配了 NEXT_PUBLIC_IMAGE_BUCKET 时优先上传到 Supabase Storage，失败自动回退内嵌。
+ * 为什么不把 base64 塞进正文：一屏 base64 没法阅读、每次保存都拖着几百 KB、
+ * 多端同步和搜索都会被拖慢。所以正文里只留短 URL，原图存在 Supabase Storage。
  */
 
 export interface PreparedImage {
-  /** 可直接塞进 Markdown 的 data URL（image/webp 或 image/jpeg） */
-  dataUrl: string;
+  /** 压缩后的二进制，直接 POST */
+  blob: Blob;
   mime: string;
   width: number;
   height: number;
@@ -19,42 +17,27 @@ export interface PreparedImage {
   bytes: number;
   /** 原始字节数 */
   originalBytes: number;
-  /** 安全文件名（不含扩展名） */
-  name: string;
-  /** 压缩后仍然偏大（内嵌会拖慢同步） */
-  oversize: boolean;
+  /** 安全文件名（含扩展名） */
+  fileName: string;
 }
 
 /** 单张原图上限，超过直接拒绝，免得浏览器卡死 */
-export const MAX_SOURCE_BYTES = 20 * 1024 * 1024;
-/** 长边上限 */
-const MAX_EDGE = 1440;
-/** 短边下限，再小就不压缩了 */
-const MIN_EDGE = 520;
-/** 目标字节数 */
-const TARGET_BYTES = 300 * 1024;
-/** 超过这个尺寸就提示用户 */
-const WARN_BYTES = 900 * 1024;
+export const MAX_SOURCE_BYTES = 25 * 1024 * 1024;
+/** 原图长边上限：截图文字要清楚，2000px 起步 */
+const MAX_EDGE = 2000;
+/** 短边下限，再小就不缩了 */
+const MIN_EDGE = 900;
+/** 超长截图按宽度缩放时的宽度 */
+const TALL_WIDTH = 1400;
+/** 服务端单文件上限 6MB，这里压到 1.6MB 以内保险 */
+const TARGET_BYTES = 1.6 * 1024 * 1024;
 
-const QUALITIES = [0.86, 0.74, 0.62];
-const EDGE_STEPS = 6;
+const QUALITIES = [0.94, 0.88, 0.8];
+const EDGE_STEPS = 5;
 
-function canvasToBlob(
-  canvas: HTMLCanvasElement,
-  mime: string,
-  quality: number,
-): Promise<Blob | null> {
+function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality: number): Promise<Blob | null> {
   return new Promise((resolve) => {
     canvas.toBlob((blob) => resolve(blob), mime, quality);
-  });
-}
-
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result ?? ""));
-    reader.onerror = () => reject(reader.error ?? new Error("读取图片失败"));
-    reader.readAsDataURL(blob);
   });
 }
 
@@ -86,12 +69,7 @@ async function decode(
   if (typeof createImageBitmap === "function") {
     try {
       const bitmap = await createImageBitmap(file);
-      return {
-        width: bitmap.width,
-        height: bitmap.height,
-        source: bitmap,
-        done: () => bitmap.close(),
-      };
+      return { width: bitmap.width, height: bitmap.height, source: bitmap, done: () => bitmap.close() };
     } catch {
       // 某些浏览器对 HEIC / SVG 不支持，走 <img> 兜底
     }
@@ -103,12 +81,7 @@ async function decode(
     element.onerror = () => reject(new Error("无法解码这张图片"));
     element.src = url;
   });
-  return {
-    width: image.naturalWidth,
-    height: image.naturalHeight,
-    source: image,
-    done: () => URL.revokeObjectURL(url),
-  };
+  return { width: image.naturalWidth, height: image.naturalHeight, source: image, done: () => URL.revokeObjectURL(url) };
 }
 
 function draw(
@@ -134,7 +107,7 @@ function draw(
 }
 
 /**
- * 压缩单张图片。失败时抛错，由调用方提示。
+ * 压缩单张图片。尽量保住清晰度：先降画质，再缩尺寸。
  */
 export async function prepareImage(file: File): Promise<PreparedImage> {
   if (!file.type.startsWith("image/")) {
@@ -142,20 +115,36 @@ export async function prepareImage(file: File): Promise<PreparedImage> {
   }
   if (file.size > MAX_SOURCE_BYTES) {
     throw new Error(
-      `${file.name || "这张图"} 有 ${(file.size / 1024 / 1024).toFixed(1)}MB，请先压到 20MB 以内`,
+      `${file.name || "这张图"} 有 ${(file.size / 1024 / 1024).toFixed(1)}MB，请先压到 25MB 以内`,
     );
   }
 
   const decoded = await decode(file);
   const longest = Math.max(decoded.width, decoded.height) || 1;
+
+  // 小图、动图直接原样上传：二次编码只会更糊，GIF 还会丢掉动画帧
+  const keepOriginal =
+    file.type === "image/gif" || (longest <= MAX_EDGE && file.size <= 700 * 1024);
+  if (keepOriginal) {
+    decoded.done();
+    return {
+      blob: file,
+      mime: file.type || "image/png",
+      width: decoded.width,
+      height: decoded.height,
+      bytes: file.size,
+      originalBytes: file.size,
+      fileName: `${safeName(file.name || "image")}-${Date.now().toString(36)}.${file.type === "image/gif" ? "gif" : file.type === "image/png" ? "png" : "jpg"}`,
+    };
+  }
   // 超长截图（长宽比 > 1.8）按宽度缩放，否则整张压成长条看不清正文
   const isTall = decoded.height > decoded.width * 1.8;
   const basis = isTall ? Math.max(1, decoded.width) : longest;
-  let edge = Math.min(isTall ? 1100 : MAX_EDGE, basis);
+  let edge = Math.min(isTall ? TALL_WIDTH : MAX_EDGE, basis);
 
-  let best: { blob: Blob; dataUrl: string; width: number; height: number } | null = null;
-  const mime: "image/webp" | "image/jpeg" = canvasSupportsWebp() ? "image/webp" : "image/jpeg";
+  const mime = canvasSupportsWebp() ? "image/webp" : "image/jpeg";
   const opaque = mime === "image/jpeg";
+  let best: { blob: Blob; width: number; height: number } | null = null;
 
   try {
     for (let step = 0; step < EDGE_STEPS; step += 1) {
@@ -164,20 +153,20 @@ export async function prepareImage(file: File): Promise<PreparedImage> {
       const height = Math.max(1, Math.round(decoded.height * scale));
       const canvas = draw(decoded.source, width, height, opaque);
 
-      let smallest: { blob: Blob; dataUrl: string } | null = null;
+      let smallest: Blob | null = null;
       for (const quality of QUALITIES) {
         const blob = await canvasToBlob(canvas, mime, quality);
         if (!blob) continue;
-        if (!smallest || blob.size < smallest.blob.size) {
-          smallest = { blob, dataUrl: await blobToDataUrl(blob) };
-        }
+        if (!smallest || blob.size < smallest.size) smallest = blob;
         if (blob.size <= TARGET_BYTES) break;
       }
       if (smallest) {
-        best = { ...smallest, width, height };
-        if (smallest.blob.size <= TARGET_BYTES) break;
+        best = { blob: smallest, width, height };
+        if (smallest.size <= TARGET_BYTES) break;
       }
-      const next = Math.round(edge * 0.78);
+      // 原图本来就小于目标尺寸时不必再缩
+      if (scale === 1 && (!smallest || smallest.size <= TARGET_BYTES * 1.2)) break;
+      const next = Math.round(edge * 0.8);
       if (next < MIN_EDGE) break;
       edge = next;
     }
@@ -187,42 +176,30 @@ export async function prepareImage(file: File): Promise<PreparedImage> {
 
   if (!best) throw new Error("图片压缩失败，换一张试试");
 
+  const ext = mime === "image/webp" ? "webp" : "jpg";
   return {
-    dataUrl: best.dataUrl,
+    blob: best.blob,
     mime,
     width: best.width,
     height: best.height,
     bytes: best.blob.size,
     originalBytes: file.size,
-    name: `${safeName(file.name || "image")}-${Date.now().toString(36)}`,
-    oversize: best.blob.size > WARN_BYTES,
+    fileName: `${safeName(file.name || "image")}-${Date.now().toString(36)}.${ext}`,
   };
 }
 
-/**
- * 有对象存储就上传并返回公开地址，否则返回 null（调用方回退 data URL）。
- * 只读 env，不在模块顶层访问 window。
- */
-export async function uploadPreparedImage(image: PreparedImage): Promise<string | null> {
-  const bucket = process.env.NEXT_PUBLIC_IMAGE_BUCKET;
-  if (!bucket) return null;
-  try {
-    const { getSupabaseBrowserClient } = await import("@/lib/supabase/client");
-    const supabase = getSupabaseBrowserClient();
-    if (!supabase) return null;
-    const blob = await (await fetch(image.dataUrl)).blob();
-    const day = new Date().toISOString().slice(0, 10);
-    const path = `${day}/${image.name}`;
-    const { error } = await supabase.storage.from(bucket).upload(path, blob, {
-      contentType: image.mime,
-      cacheControl: "31536000",
-      upsert: false,
-    });
-    if (error) return null;
-    return supabase.storage.from(bucket).getPublicUrl(path).data.publicUrl ?? null;
-  } catch {
-    return null;
+/** 上传到 Supabase Storage（服务端用 service_role 写入，桶自动创建） */
+export async function uploadPreparedImage(image: PreparedImage): Promise<string> {
+  const form = new FormData();
+  form.append("file", image.blob, image.fileName);
+
+  const response = await fetch("/api/upload", { method: "POST", body: form });
+  const payload = (await response.json().catch(() => null)) as { url?: string; error?: string } | null;
+
+  if (!response.ok || !payload?.url) {
+    throw new Error(payload?.error || `图片上传失败（HTTP ${response.status}）`);
   }
+  return payload.url;
 }
 
 /** 生成 Markdown 图片片段 */

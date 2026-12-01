@@ -143,27 +143,25 @@ export function PostEditor({
     });
   }
 
-  /** 选图 / 贴图 / 拖图都走这里：压缩 → （可选）上传 → 插入 Markdown */
+  /** 选图 / 贴图 / 拖图都走这里：压缩 → 上传 Storage 拿短链接 → 插入 Markdown */
   async function addImages(files: File[]) {
     const images = files.filter((file) => file.type.startsWith("image/"));
     if (!images.length) return;
 
     setBusy(true);
-    setHint(null);
+    setHint("正在压缩并上传图片…");
     let added = 0;
-    let lastSize = "";
+    let lastInfo = "";
     let problem: string | null = null;
 
     for (const file of images) {
       try {
         const prepared = await prepareImage(file);
-        const remote = await uploadPreparedImage(prepared);
-        insertSnippet(`\n${markdownForImage(remote ?? prepared.dataUrl, prepared.name)}\n`);
+        const url = await uploadPreparedImage(prepared);
+        const alt = (file.name || "图片").replace(/\.[^.]+$/, "").slice(0, 40);
+        insertSnippet(`\n${markdownForImage(url, alt)}\n`);
         added += 1;
-        lastSize = `${prepared.width}×${prepared.height} · ${humanBytes(prepared.bytes)}`;
-        if (prepared.oversize) {
-          problem = "图片压完仍然偏大（>900KB），多端同步会变慢，建议截图时裁小一点";
-        }
+        lastInfo = `${prepared.width}×${prepared.height} · ${humanBytes(prepared.bytes)}`;
       } catch (caught) {
         problem = caught instanceof Error ? caught.message : "图片处理失败";
       }
@@ -171,7 +169,7 @@ export function PostEditor({
 
     setBusy(false);
     if (added) {
-      const message = `已插入 ${added} 张图片（${lastSize}）`;
+      const message = `已插入 ${added} 张图片（${lastInfo}，已存到云端）`;
       setHint(message);
       toast(message, "ok");
     }
@@ -373,9 +371,9 @@ export function PostEditor({
 
         <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
           {busy
-            ? "正在压缩图片…"
+            ? "正在压缩并上传图片…"
             : hint ??
-              "支持粘贴截图（Ctrl+V）、拖拽图片进输入框。图片会自动压到 300KB 以内再插入，导出 .md / .doc 时随正文带走。"}
+              "支持粘贴截图（Ctrl+V）、拖拽图片进输入框。图片上传到 Supabase Storage，正文只留短链接，保存后点图片可放大查看。"}
         </p>
 
         {error ? <p className="text-xs text-[var(--danger)]">{error}</p> : null}
