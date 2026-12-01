@@ -1,13 +1,27 @@
 import type { TaskDraft, TaskPriority } from "@/lib/types";
+import {
+  addZonedDays,
+  formatZonedShort,
+  instantOf,
+  zonedParts,
+  zonedToday,
+  zonedWeekday,
+  type CivilDate,
+} from "@/lib/timezone";
 
 /**
  * 内置中文时间解析器（无 LLM 时的降级方案，也可作为 /api/extract 的兜底）。
  *
+ * 时区：全部按东八区（Asia/Shanghai / UTC+8）计算「今天」「明天」「本周五」和目标时刻，
+ * 再换算成绝对时刻的 ISO 字符串入库。这样无论跑在本地（UTC+8）还是 Vercel（UTC+0），
+ * 「明天 19:00」都稳定落成北京时间 19:00。
+ *
  * 支持：
  *   今晚22:00 / 明天下午3点 / 本周五 / 下周一 / 3天后 / 2小时后 / 12月5日 / 5号 / 周末 / 月底
+ *   中文数字小时：八点 / 九点半 / 十点一刻 / 晚上八点二十 / 下午两点
  *   #标签、紧急/稍后 之类的优先级词、多任务拆分（换行、分号、顿号加日期）
  *
- * 全部是纯函数，服务端（/api/extract）与浏览器（AI 收集箱）共用。
+ * 全部是纯函数，服务端（/api/extract、/api/ingest）与浏览器（AI 收集箱）共用。
  */
 
 const WEEKDAY_INDEX: Record<string, number> = {
@@ -28,8 +42,50 @@ const PERIOD_HOUR: Array<{ pattern: RegExp; hour: number }> = [
   { pattern: /中午|正午/, hour: 12 },
   { pattern: /下午|午后/, hour: 15 },
   { pattern: /傍晚|黄昏/, hour: 18 },
-  { pattern: /今晚|晚上|夜里|夜间/, hour: 21 },
+  { pattern: /今晚|晚上|夜里|夜间|明晚/, hour: 21 },
 ];
+
+const PERIOD_WORDS = "凌晨|早上|早晨|清晨|上午|中午|正午|下午|午后|傍晚|黄昏|今早|今晚|今夜|今儿|明早|明晚|晚上|夜里|夜间";
+
+/** 阿拉伯数字或中文数字（零〇一二两三四五六七八九十，最多三位） */
+const NUM_PATTERN = "(?:\\d{1,2}|[零〇一二两三四五六七八九十]{1,3})";
+
+const CN_DIGITS: Record<string, number> = {
+  零: 0,
+  〇: 0,
+  一: 1,
+  二: 2,
+  两: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+};
+
+/** 中文数字 → 数值：八=8、十=10、十五=15、二十=20、二十三=23。无法识别返回 null。 */
+function cnNumber(raw: string): number | null {
+  const text = raw.trim();
+  if (!text) return null;
+  if (/^\d+$/.test(text)) return Number(text);
+  if (!/^[零〇一二两三四五六七八九十]+$/.test(text)) return null;
+
+  let total = 0;
+  let current = 0;
+  for (const char of text) {
+    if (char === "十") {
+      total += (current === 0 ? 1 : current) * 10;
+      current = 0;
+    } else if (char in CN_DIGITS) {
+      current = CN_DIGITS[char];
+    } else {
+      return null;
+    }
+  }
+  return total + current;
+}
 
 interface ParsedTime {
   hour: number;
@@ -37,24 +93,19 @@ interface ParsedTime {
   matched: string;
 }
 
-interface ParsedDay {
-  date: Date;
-  /** 是否只给了「相对/绝对日期」而没有具体时刻 */
-  hasExplicitTime: boolean;
+interface ParsedDayCivil {
+  kind: "civil";
+  date: CivilDate;
   matched: string;
 }
 
-function startOfDay(d: Date): Date {
-  const copy = new Date(d);
-  copy.setHours(0, 0, 0, 0);
-  return copy;
+interface ParsedDayInstant {
+  kind: "instant";
+  instant: Date;
+  matched: string;
 }
 
-function atHour(base: Date, hour: number, minute = 0): Date {
-  const copy = startOfDay(base);
-  copy.setHours(hour, minute, 0, 0);
-  return copy;
-}
+type ParsedDay = ParsedDayCivil | ParsedDayInstant;
 
 function defaultHourFor(text: string): number {
   for (const p of PERIOD_HOUR) {
@@ -65,7 +116,7 @@ function defaultHourFor(text: string): number {
 
 /** 12 小时制 + 时段词 → 24 小时制 */
 function normalizeHour(rawHour: number, text: string): number {
-  const isAfternoon = /下午|傍晚|晚上|今晚|夜里|夜间|午后|黄昏/.test(text);
+  const isAfternoon = /下午|傍晚|晚上|今晚|明晚|夜里|夜间|午后|黄昏/.test(text);
   const isNoon = /中午|正午/.test(text);
   if (rawHour > 23) return 23;
   if (rawHour === 12) return isNoon || isAfternoon ? 12 : 9;
@@ -74,26 +125,65 @@ function normalizeHour(rawHour: number, text: string): number {
   return rawHour;
 }
 
+/** 取某个位置之前紧邻的时段词（用于把「晚上」一起从标题里剥掉） */
+function leadingPeriod(text: string, index: number): string {
+  const head = text.slice(0, index);
+  const match = head.match(new RegExp(`(${PERIOD_WORDS})$`));
+  return match?.[1] ?? "";
+}
+
 function parseTime(text: string): ParsedTime | null {
-  // 22:00 / 22：00 / 22:00:00
+  // 22:00 / 22：00 / 22:00:30 / 晚上8:30
   const colon = text.match(/(^|\D)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)/);
   if (colon) {
     const hour = normalizeHour(Number(colon[2]), text);
     const minute = Math.min(59, Number(colon[3]));
-    return { hour, minute, matched: colon[0].trim() };
+    // colon[0] 可能带一个前置非数字字符（如「天19:00」里的「天」），只取真正的时间部分
+    const timeOnly = colon[0].slice(colon[1].length).trim();
+    const period = leadingPeriod(text, (colon.index ?? 0) + colon[1].length);
+    return { hour, minute, matched: `${period}${timeOnly}`.trim() };
   }
 
-  // 3点 / 3点半 / 3点20 / 下午3点
-  const diǎn = text.match(/(^|\D)(\d{1,2})\s*点\s*(半|\d{1,2}\s*分?)?/);
-  if (diǎn) {
-    const hour = normalizeHour(Number(diǎn[2]), text);
+  // 3点 / 八点 / 九点半 / 十点一刻 / 晚上八点二十 / 下午两点
+  const dian = text.match(
+    new RegExp(
+      `(${PERIOD_WORDS})?\\s*(${NUM_PATTERN})\\s*[点點]\\s*(半|一刻|三刻|整|${NUM_PATTERN}\\s*分?)?`,
+    ),
+  );
+  if (dian) {
+    const matchedText = dian[0].trim();
+    const after = text.slice((dian.index ?? 0) + dian[0].length);
+    // 「一点儿」「有点」这类不是时间
+    if (/^[儿点]/.test(after) || /^有/.test(matchedText)) return null;
+
+    const hourValue = cnNumber(dian[2]);
+    if (hourValue === null) return null;
+
     let minute = 0;
-    if (diǎn[3]) {
-      minute = diǎn[3].startsWith("半")
-        ? 30
-        : Math.min(59, Number(diǎn[3].replace(/[^\d]/g, "")) || 0);
+    const tail = (dian[3] ?? "").trim();
+    if (tail) {
+      if (tail.startsWith("半")) minute = 30;
+      else if (tail.startsWith("一刻")) minute = 15;
+      else if (tail.startsWith("三刻")) minute = 45;
+      else if (tail.startsWith("整")) minute = 0;
+      else {
+        const parsed = cnNumber(tail.replace(/分/g, ""));
+        minute = parsed === null ? 0 : Math.min(59, parsed);
+      }
     }
-    return { hour, minute, matched: diǎn[0].trim() };
+
+    const hasPeriodWord = new RegExp(PERIOD_WORDS).test(text);
+    const parsedHour = normalizeHour(hourValue, text);
+    // 口语里单说「两点/三点/五点」通常指下午（1–6 点）；有「凌晨/早上/上午」等词时保持原样
+    const hour =
+      !hasPeriodWord && hourValue >= 1 && hourValue <= 6 ? hourValue + 12 : parsedHour;
+
+    return {
+      hour,
+      minute,
+      // dian[0] 已包含时段词（如「晚上八点半」），不要再拼一次
+      matched: matchedText,
+    };
   }
 
   // 晚上 / 今晚（没有具体点数）
@@ -106,19 +196,37 @@ function parseTime(text: string): ParsedTime | null {
 }
 
 function parseDay(text: string, now: Date): ParsedDay | null {
-  const today = startOfDay(now);
+  const today = zonedToday(now);
 
-  // N 天后 / N 周后 / N 小时后 / N 分钟后
-  const relative = text.match(/(\d{1,2})\s*(天|日|周|个?星期|小时|钟头|分钟)\s*(后|之后|以后|内)/);
+  // N 天后 / N 周后 / N 小时后 / N 分钟后（数字或中文数字）
+  const relative = text.match(
+    new RegExp(`(${NUM_PATTERN})\\s*(天|日|周|个?星期|小时|钟头|分钟)\\s*(后|之后|以后|内)`),
+  );
   if (relative) {
-    const n = Number(relative[1]);
-    const unit = relative[2];
-    const d = new Date(now);
-    if (unit === "天" || unit === "日") d.setDate(d.getDate() + n);
-    else if (unit.includes("周") || unit.includes("星期")) d.setDate(d.getDate() + n * 7);
-    else if (unit === "小时" || unit === "钟头") d.setHours(d.getHours() + n);
-    else d.setMinutes(d.getMinutes() + n);
-    return { date: d, hasExplicitTime: false, matched: relative[0] };
+    const n = cnNumber(relative[1]);
+    if (n !== null) {
+      const unit = relative[2];
+      if (unit === "小时" || unit === "钟头") {
+        return {
+          kind: "instant",
+          instant: new Date(now.getTime() + n * 3_600_000),
+          matched: relative[0],
+        };
+      }
+      if (unit === "分钟") {
+        return {
+          kind: "instant",
+          instant: new Date(now.getTime() + n * 60_000),
+          matched: relative[0],
+        };
+      }
+      const days = unit.includes("周") || unit.includes("星期") ? n * 7 : n;
+      return {
+        kind: "civil",
+        date: addZonedDays(today, days),
+        matched: relative[0],
+      };
+    }
   }
 
   // 今天 / 明天 / 后天 / 大后天（今明后可带 早/晚/白天）
@@ -131,9 +239,7 @@ function parseDay(text: string, now: Date): ParsedDay | null {
   for (const item of namedDays) {
     const m = text.match(item.re);
     if (m) {
-      const d = new Date(today);
-      d.setDate(d.getDate() + item.offset);
-      return { date: d, hasExplicitTime: false, matched: m[0] };
+      return { kind: "civil", date: addZonedDays(today, item.offset), matched: m[0] };
     }
   }
 
@@ -143,51 +249,54 @@ function parseDay(text: string, now: Date): ParsedDay | null {
     const prefix = week[1] ?? "";
     const target = WEEKDAY_INDEX[week[2]];
     if (target !== undefined) {
-      const current = today.getDay();
-      const mondayOffset = current === 0 ? -6 : 1 - current;
-      let diff = target - current;
+      const current = zonedWeekday(now);
       const isNextWeek = /下周|下个周|下星期/.test(prefix);
+      let diff = target - current;
       if (isNextWeek) {
         const daysToNextMonday = ((8 - current) % 7) || 7;
         diff = daysToNextMonday + (target === 0 ? 6 : target - 1);
-      } else {
-        // 本周 / 本周内：同一天或之后的最近一次，已过则顺延一周
-        if (diff < 0) diff += 7;
+      } else if (diff < 0) {
+        // 本周内：已过则顺延到下一周的同一天
+        diff += 7;
       }
-      const d = new Date(today);
-      d.setDate(d.getDate() + diff + (mondayOffset - mondayOffset)); // 显式保持可读
-      return { date: d, hasExplicitTime: false, matched: week[0] };
+      return { kind: "civil", date: addZonedDays(today, diff), matched: week[0] };
     }
   }
 
   // 12月5日 / 12-5 / 5号 / 5日
   const monthDay = text.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?/);
   if (monthDay) {
-    const month = Math.min(12, Number(monthDay[1])) - 1;
+    const month = Math.min(12, Number(monthDay[1]));
     const day = Math.min(31, Number(monthDay[2]));
-    const d = new Date(now.getFullYear(), month, day);
-    if (d.getTime() < today.getTime()) d.setFullYear(d.getFullYear() + 1);
-    return { date: d, hasExplicitTime: false, matched: monthDay[0] };
+    const sameYear = { year: today.year, month, day };
+    const target = instantOf(sameYear, 23, 59).getTime() < instantOf(today, 0, 0).getTime()
+      ? { year: today.year + 1, month, day }
+      : sameYear;
+    return { kind: "civil", date: target, matched: monthDay[0] };
   }
   const dayOnly = text.match(/(^|\D)(\d{1,2})\s*[日号](?![\d:：])/);
   if (dayOnly) {
     const day = Math.min(31, Number(dayOnly[2]));
-    const d = new Date(now.getFullYear(), now.getMonth(), day);
-    if (d.getTime() < today.getTime()) d.setMonth(d.getMonth() + 1);
-    return { date: d, hasExplicitTime: false, matched: dayOnly[0].trim() };
+    const sameMonth = { year: today.year, month: today.month, day };
+    const target = sameMonth.day < today.day
+      ? { year: today.year, month: today.month + 1, day }
+      : sameMonth;
+    return { kind: "civil", date: target, matched: dayOnly[0].trim() };
   }
 
-  // 周末 / 月底 / 月底前
+  // 周末 / 月底
   if (/周末/.test(text)) {
-    const d = new Date(today);
-    const diff = (6 - today.getDay() + 7) % 7 || 6;
-    d.setDate(d.getDate() + diff);
-    return { date: d, hasExplicitTime: false, matched: "周末" };
+    const current = zonedWeekday(now);
+    const diff = current === 0 || current === 6 ? 0 : 6 - current;
+    return { kind: "civil", date: addZonedDays(today, diff), matched: "周末" };
   }
   if (/月底/.test(text)) {
-    const d = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-    if (d.getTime() < today.getTime()) d.setMonth(d.getMonth() + 1);
-    return { date: d, hasExplicitTime: false, matched: "月底" };
+    const lastDay = new Date(Date.UTC(today.year, today.month, 0)).getUTCDate();
+    const sameMonth = { year: today.year, month: today.month, day: lastDay };
+    const target = sameMonth.day < today.day
+      ? { year: today.year, month: today.month + 1, day: lastDay }
+      : sameMonth;
+    return { kind: "civil", date: target, matched: "月底" };
   }
 
   return null;
@@ -211,14 +320,15 @@ function extractTags(text: string): { tags: string[]; rest: string } {
 /** 去掉解析痕迹，得到干净的标题 */
 function cleanTitle(raw: string, matched: string[]): string {
   let title = raw;
-  for (const token of matched) {
-    if (!token) continue;
+  // 长片段优先，避免「今晚22:00」先被「今晚」拆开后残留「22:00」
+  const tokens = [...matched].filter(Boolean).sort((a, b) => b.length - a.length);
+  for (const token of tokens) {
     title = title.split(token).join(" ");
   }
   return title
     .replace(/^[\s\-•*·]+/, "")
     .replace(/^\d+[.、)]\s*/, "")
-    .replace(/(今天|明天|后天|本周|这周|下周|周末|月底|之前|以前|前|要|请|记得|安排)/g, (m) =>
+    .replace(/(今天|明天|后天|本周|这周|下周|周末|月底|之前|以前|前|要|请|记得|安排|晚上|下午|上午|早上|中午)/g, (m) =>
       /(今天|明天|后天|本周|这周|下周|周末|月底)/.test(m) ? m : " ",
     )
     .replace(/[，,。;；:：]+$/g, "")
@@ -244,21 +354,27 @@ export function parseSingleTask(raw: string, now = new Date()): TaskDraft | null
   const priority = parsePriority(rest);
 
   const matched = [dayInfo?.matched ?? "", timeInfo?.matched ?? ""];
+  const today = zonedToday(now);
+
+  const hour = timeInfo?.hour ?? defaultHourFor(rest);
+  const minute = timeInfo?.minute ?? 0;
 
   let dueAt: string | null = null;
   if (dayInfo) {
-    const base = new Date(dayInfo.date);
-    const hour = timeInfo?.hour ?? defaultHourFor(rest);
-    const minute = timeInfo?.minute ?? 0;
-    const candidate = atHour(base, hour, minute);
-    // 只给了时刻且已过点 → 顺延到明天
-    if (!dayInfo.matched && candidate.getTime() < now.getTime()) {
-      candidate.setDate(candidate.getDate() + 1);
+    if (dayInfo.kind === "instant") {
+      const parts = zonedParts(dayInfo.instant);
+      const base: CivilDate = { year: parts.year, month: parts.month, day: parts.day };
+      const candidate = timeInfo ? instantOf(base, hour, minute) : dayInfo.instant;
+      dueAt = candidate.toISOString();
+    } else {
+      dueAt = instantOf(dayInfo.date, hour, minute).toISOString();
     }
-    dueAt = candidate.toISOString();
   } else if (timeInfo) {
-    const candidate = atHour(now, timeInfo.hour, timeInfo.minute);
-    if (candidate.getTime() < now.getTime()) candidate.setDate(candidate.getDate() + 1);
+    let candidate = instantOf(today, hour, minute);
+    // 只给了时刻且今天已过 → 顺延到明天同一时刻（按东八区日历加一天）
+    if (candidate.getTime() < now.getTime()) {
+      candidate = instantOf(addZonedDays(today, 1), hour, minute);
+    }
     dueAt = candidate.toISOString();
   }
 
@@ -291,14 +407,11 @@ export function parseQuickInput(input: string, now = new Date()): QuickParseResu
   return { drafts, segments: segments.length };
 }
 
-/** 给 UI 用的一句话摘要 */
+/** 给 UI 用的一句话摘要（时间按东八区展示，不受设备时区影响） */
 export function describeDraft(draft: TaskDraft): string {
   const bits: string[] = [];
   if (draft.due_at) {
-    const d = new Date(draft.due_at);
-    bits.push(
-      `${d.getMonth() + 1}/${d.getDate()} ${`${d.getHours()}`.padStart(2, "0")}:${`${d.getMinutes()}`.padStart(2, "0")}`,
-    );
+    bits.push(formatZonedShort(new Date(draft.due_at)));
   } else {
     bits.push("无截止");
   }

@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { parseQuickInput } from "@/lib/parse/quick-parse";
+import { HUB_OFFSET_LABEL, nowForPrompt } from "@/lib/timezone";
 import type { TaskDraft, TaskPriority } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -29,8 +30,8 @@ const LLM_API_KEY = (process.env.LLM_API_KEY ?? "").trim();
 const SYSTEM_PROMPT = `你是中文个人待办解析器。把用户的一段通知或速记拆成若干条任务。
 要求：
 1. 只输出 JSON，不要解释，格式：{"tasks":[{"title":"…","due_at":"ISO8601 或 null","priority":"low|normal|high","tags":["…"]}]}
-2. 时间要基于下面给出的当前时间换算成带时区的 ISO 8601（例如 2026-11-30T22:00:00+08:00）。
-3. 明确是"今晚 22:00""明天下午 3 点""本周五""3 天后"这类相对说法时，务必换算成绝对时间。
+2. 用户身处中国，所有时间一律按北京时间（Asia/Shanghai，固定 UTC+8）理解；due_at 必须带时区偏移，形如 2026-12-02T19:00:00+08:00，禁止输出不带时区的裸时间。
+3. 明确是"今晚 22:00""明天下午 3 点""本周五""3 天后"这类相对说法时，务必基于下面给出的北京时间换算成绝对时间。
 4. 没提到的时间就填 null；没提到优先级用 normal。
 5. 一条任务只保留动作与对象，去掉"提醒我""记得"等口头语。`;
 
@@ -40,9 +41,22 @@ interface NormalizedResult {
   model?: string;
 }
 
+/**
+ * 把大模型返回的时间归一化成 UTC ISO 字符串。
+ * 关键：不带时区的裸时间（如 2026-12-02T19:00:00）必须按东八区解释，
+ * 否则在 Vercel（UTC+0）的运行时会被当成 UTC 19:00，北京时间就错成次日 03:00。
+ */
 function normalizeDue(value: string | null | undefined): string | null {
   if (!value) return null;
-  const date = new Date(value);
+  const raw = value.trim();
+  if (!raw) return null;
+
+  const hasZone = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(raw);
+  const candidate = hasZone
+    ? raw
+    : `${raw}${HUB_OFFSET_LABEL}`;
+
+  const date = new Date(candidate);
   if (Number.isNaN(date.getTime())) return null;
   return date.toISOString();
 }
@@ -126,7 +140,7 @@ export async function POST(request: Request) {
   }
 
   const text = parsed.data.text;
-  const nowIso = new Date().toISOString();
+  const nowIso = nowForPrompt(new Date());
 
   if (LLM_API_KEY) {
     const llm = await callLlm(text, nowIso);
