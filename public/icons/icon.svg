@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Personal Hub">
+  <defs>
+    <linearGradient id="hubGradient" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6366f1" />
+      <stop offset="0.55" stop-color="#818cf8" />
+      <stop offset="1" stop-color="#22d3ee" />
+    </linearGradient>
+    <pattern id="hubDots" width="26" height="26" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="3" r="2.4" fill="#ffffff" opacity="0.16" />
+    </pattern>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#hubGradient)" />
+  <rect width="512" height="512" rx="116" fill="url(#hubDots)" />
+  <g stroke="#ffffff" stroke-width="46" stroke-linecap="round" fill="none">
+    <path d="M170 132v248" />
+    <path d="M342 132v248" />
+    <path d="M170 256h172" />
+  </g>
+</svg>
